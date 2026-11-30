@@ -23,13 +23,13 @@ python -m venv .venv                # on a OneDrive-synced folder, create the ve
 pip install -e ".[dev]"
 
 radar run                           # today's snapshot into data/, report into site/
-pytest                              # 30+ offline tests
+pytest                              # 55 offline tests
 ```
 
 | Command | What it does |
 | --- | --- |
 | `radar collect` | Fetches today's snapshot and writes `data/snapshots/snapshot_date=YYYY-MM-DD/actors.parquet`. Options: `--data`, `--newest-pages` (default 3), `--pause` seconds between calls (default 1), `--date` (tests and backfills). |
-| `radar report` | Reads every snapshot under `--data` and writes `site/index.html` and `site/report.md`. |
+| `radar report` | Reads every snapshot under `--data` and writes `site/index.html` and `site/report.md`: the opportunity ranking, the top niches' history charts and the metric tables. |
 | `radar run` | `collect`, then `report`. This is what the workflow runs. |
 
 The collector identifies itself with a neutral User-Agent. Set `RADAR_USER_AGENT` to add your own contact info.
@@ -66,6 +66,30 @@ All of it is SQL over the `snap` view (see `src/radar/metrics.py`; thresholds ar
 | Entrants | Actors first seen in the last 14 days (after the very first snapshot). A `rank_newest` means a genuinely new launch. |
 | Personal-data hint | A warning when most of a niche's titles mention profiles, e-mails, followers or social networks. A keyword heuristic, not a legal analysis. |
 
+### Opportunity score
+
+The report opens with **Melhores oportunidades**: the top 15 niches (target + what is extracted, e.g. `taobao product`) by a 0 to 100 score, computed in SQL by `metrics.opportunity_scores`. Every component is scaled to 0..1 and multiplied by its weight; weights sum to 100. Each row of the report shows the raw value and the points it earned, so the ranking can be audited. Only niches with 100+ users in 30 days and at least one active Actor are scored.
+
+| Component | Points | Measure | Why it is there |
+| --- | --- | --- | --- |
+| Demand | 25 | users 30d, log scale: 100 = 0, 10,000 = full | no users, no revenue; the log keeps one giant niche from crushing the rest |
+| Growth | 20 | Δ7d (full at +40%, weight 60%) and ritmo (full at 1.50×, weight 40%); whichever exists; none = 0 | entering a growing niche is cheaper than taking users from incumbents; ritmo covers the first days, before any Δ7d |
+| Few competitors | 12 | active Actors, log scale: 1 = full, 25+ = 0 | every active Actor splits the same demand |
+| Weak leader | 10 | leader's share of users: 20% or less = full, 90%+ = 0 | a leader holding almost everything is hard to dislodge |
+| No official Apify | 8 | share held by `apify/` Actors: 0% = full, 50%+ = 0 | official Actors hold a large share of the Store's users (about 35%); where they dominate, little is left for a new Actor |
+| Quality gap | 15 | share of demand on Actors that fail or are rated badly (see above): 50%+ = full | unhappy users switch; the most direct opening for a better competitor |
+| Price | 10 | median price per event, log scale: US$ 0.001 = 0, US$ 0.02 = full; no price = 0 | a very low price does not pay for maintaining the Actor |
+| **Penalty** | −10 | most Actors of the niche look like personal data | LGPD / GDPR risk |
+| **Penalty** | −15 | target (or leading Actor's slug) is a site that needs login or blocks scrapers: `BLOCKED_TARGETS` in `metrics.py` | expensive to maintain, breaks often |
+
+Score = sum of the points minus the penalties, floored at 0. Unknown values never earn points (no price, no history, no shares). The anchors were set from the Store's real distribution (on the first ten snapshots the median niche had about 340 users and 3 active Actors) and live as constants at the top of `metrics.py`; the report prints the same weights from those constants, so the docs cannot drift. Known weak spots: the ranking reads only the latest day's snapshot, and the API skips ~15% of the Store at random each day, so a niche whose only active Actor was skipped that day drops out until the next; a niche with a single Actor gets full "few competitors" points but none for the leader, and the personal-data and blocked-target lists are keyword heuristics. The score is a filter to decide what to investigate, not a revenue forecast.
+
+### History charts
+
+Under the ranking, one small line chart per top niche shows its daily users 30d. They are inline SVG written by `report.chart_svg`: no JavaScript, no extra dependency, they follow the page's light and dark theme, and `report.md` carries the same data as a table with text sparklines. Because the API skips ~15% of the Store on any day, an Actor missing on a day keeps its value from up to 3 days before (an `ASOF JOIN` in `metrics.niche_history`); an Actor not yet seen counts as 0. On the first day of the window, an Actor the API skipped takes its value from the next snapshot, so the start is not understated. Niches use each Actor's latest title, applied to the whole history. The y axis does not start at zero, and a range under 10% of the level is drawn flat.
+
+**Coverage breaks.** On 2026-11-24 the collector went from ~13,000 to ~115,000 Actors in one day (the API began returning the whole Store). Totals before and after are different samples, so `metrics.coverage_breaks` flags days whose Actor count jumps by more than 50% up or a third down and stays there (a one-day dip is ignored). The charts start at the last break, and Actors first seen within 5 days of the first snapshot or of a break are not listed as recent entrants, because the Actors the API skipped on that day show up in the following ones.
+
 **Niches** come from titles, which follow "&lt;Target&gt; &lt;Thing&gt; Scraper" closely: the *target* is the site or product (`instagram`, `google`, `mercado livre`), the *niche* adds what is extracted (`instagram reel`, `google maps`). Two-word targets are learned from the data; marketing words, emoji and prices are stripped; categories are reported separately. It is a transparent heuristic, so every row shows its leading Actor for a sanity check.
 
 ## What the Store API gives you (measured 2026-11-10)
@@ -96,7 +120,7 @@ GitHub disables scheduled workflows in repositories with no activity for 60 days
 
 - **Try the whole Store (~115,000 Actors).** One ordering is capped at 15,000 positions, so it takes sweeps by category x ordering x `pricingModel` or `username`, and the big categories do not fit in one sweep either (Automation 47k, Lead Generation 43k, Developer Tools 31k, E-commerce 24k, Social Media 23k, AI 15k, Business 13k). Measure real coverage and storage first: daily files would be several times larger, which may mean a hot subset in git and the rest in Releases.
 - Move titles and categories to an append-only dimension table (only new or changed Actors per day) to shrink the daily files.
-- Per-niche trend charts once there are 30+ days of history.
+- Revisit the score weights once there are 30+ days of history, and backtest them: did last month's top niches actually grow?
 
 ## Limits
 
